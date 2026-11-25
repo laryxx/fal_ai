@@ -5,6 +5,7 @@
 import { type Dispatch, type SetStateAction, startTransition, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Clock,
   Copy,
   Download,
   Eraser,
@@ -30,6 +31,7 @@ import {
   getAspectRatioOptions,
   getVideoDurationOptions,
   getImageQualityOptions,
+  getReferenceVideoRules,
   getVideoMaxReferences,
   getVideoQualityOptions,
   type ImageQuality,
@@ -49,6 +51,7 @@ import {
   MAX_UPLOAD_VIDEO_BYTES,
   type VmakeOperation,
 } from "@/lib/vmake-options";
+import { ExtendDialog } from "@/components/extend-dialog";
 import {
   VmakeDialog,
   type VmakeSelection,
@@ -61,6 +64,9 @@ type UploadPreview = {
   previewUrl: string;
   uploadedUrl?: string;
   uploading: boolean;
+  kind: "image" | "video";
+  // Videos only (read in the browser; needed for pricing and fal's limits).
+  durationSeconds?: number;
 };
 
 const defaultImageModelId = "nano-banana-pro";
@@ -75,6 +81,7 @@ function buildGenerationFormData(args: {
   duration?: string;
   quality?: string;
   audio?: string;
+  videoMode?: string;
   references?: UploadPreview[];
 }) {
   const formData = new FormData();
@@ -97,9 +104,17 @@ function buildGenerationFormData(args: {
   }
 
   for (const item of args.references ?? []) {
-    if (item.uploadedUrl) {
+    if (!item.uploadedUrl) continue;
+    if (item.kind === "video") {
+      formData.append("referenceVideoUrls", item.uploadedUrl);
+      formData.append("referenceVideoSeconds", String(item.durationSeconds ?? 0));
+    } else {
       formData.append("referenceUrls", item.uploadedUrl);
     }
+  }
+
+  if (args.kind === "video" && args.videoMode) {
+    formData.set("videoMode", args.videoMode);
   }
 
   return formData;
@@ -244,6 +259,8 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
   const [videoDuration, setVideoDuration] = useState("8");
   const [videoQuality, setVideoQuality] = useState("1080p");
   const [videoAudio, setVideoAudio] = useState("off");
+  const [videoRefMode, setVideoRefMode] = useState("reference");
+  const [extendTarget, setExtendTarget] = useState<CreativeSummary | null>(null);
   const [inviteEmail, setInviteEmail] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -284,11 +301,12 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
         presignedUrl: string;
         publicUrl: string;
       };
-      await fetch(presignedUrl, {
+      const put = await fetch(presignedUrl, {
         method: "PUT",
         body: file,
         headers: { "Content-Type": file.type || "image/png" },
       });
+      if (!put.ok) throw new Error(`Upload failed (HTTP ${put.status})`);
       setter((prev) =>
         prev.map((p) =>
           p.previewUrl === previewUrl
@@ -298,7 +316,128 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
       );
     } catch {
       setter((prev) => prev.filter((p) => p.previewUrl !== previewUrl));
-      setMessage("Failed to upload reference image. Please try again.");
+      setMessage(`Failed to upload ${file.name || "the reference"}. Please try again.`);
+    }
+  }
+
+  async function addReferenceFiles(files: File[]) {
+    const videoTab = tab === "video";
+    const current = videoTab ? videoReferences : imageReferences;
+    const setter = videoTab ? setVideoReferences : setImageReferences;
+    const rules = videoTab ? getReferenceVideoRules(videoModelId) : null;
+    const maxImages = videoTab ? getVideoMaxReferences(videoModelId) : 4;
+    const modelLabel = videoTab
+      ? (videoModelOptions.find((option) => option.id === videoModelId)?.label ?? "This model")
+      : "Image models";
+
+    const accepted: UploadPreview[] = [];
+    const problems: string[] = [];
+    const all = () => [...current, ...accepted];
+    const count = (kind: "image" | "video") => all().filter((item) => item.kind === kind).length;
+
+    for (const file of files) {
+      if (file.type.startsWith("video/")) {
+        if (!rules) {
+          problems.push(`${modelLabel} only takes reference images.`);
+          continue;
+        }
+        if (count("video") >= rules.maxVideos) {
+          problems.push(`${modelLabel} takes up to ${rules.maxVideos} reference video(s).`);
+          continue;
+        }
+        if (rules.maxBytesEach && file.size > rules.maxBytesEach) {
+          problems.push(`${file.name} is over ${Math.round(rules.maxBytesEach / 1024 / 1024)} MB.`);
+          continue;
+        }
+        const videoBytes = all()
+          .filter((item) => item.kind === "video")
+          .reduce((sum, item) => sum + item.file.size, file.size);
+        if (rules.maxTotalBytes && videoBytes > rules.maxTotalBytes) {
+          problems.push(`Reference videos must be under ${Math.round(rules.maxTotalBytes / 1024 / 1024)} MB in total.`);
+          continue;
+        }
+        let metadata: { durationSeconds: number; width: number; height: number };
+        try {
+          metadata = await readVideoMetadata(file);
+        } catch (error) {
+          problems.push(error instanceof Error ? error.message : `Could not read ${file.name}.`);
+          continue;
+        }
+        const seconds = metadata.durationSeconds;
+        if (rules.minSecondsEach && seconds < rules.minSecondsEach - 0.1) {
+          problems.push(`${file.name} is ${seconds.toFixed(1)}s; it must be at least ${rules.minSecondsEach}s.`);
+          continue;
+        }
+        if (rules.maxSecondsEach && seconds > rules.maxSecondsEach + 0.5) {
+          problems.push(`${file.name} is ${seconds.toFixed(1)}s; it can be at most ${rules.maxSecondsEach}s.`);
+          continue;
+        }
+        const totalSeconds = all()
+          .filter((item) => item.kind === "video")
+          .reduce((sum, item) => sum + (item.durationSeconds ?? 0), seconds);
+        if (rules.maxTotalSeconds && totalSeconds > rules.maxTotalSeconds + 0.5) {
+          problems.push(`Reference videos can be at most ${rules.maxTotalSeconds}s in total.`);
+          continue;
+        }
+        if (rules.minShortSide && Math.min(metadata.width, metadata.height) < rules.minShortSide) {
+          problems.push(`${file.name} is ${metadata.width}×${metadata.height}; it must be at least ${rules.minShortSide}p.`);
+          continue;
+        }
+        accepted.push({
+          file,
+          previewUrl: URL.createObjectURL(file),
+          uploading: true,
+          kind: "video",
+          durationSeconds: seconds,
+        });
+      } else if (file.type.startsWith("image/")) {
+        if (file.size > 4 * 1024 * 1024) {
+          problems.push(`${file.name} is too large; use an image under 4 MB.`);
+          continue;
+        }
+        const limit = rules && count("video") > 0 ? Math.min(maxImages, rules.maxImagesWithVideo) : maxImages;
+        if (count("image") >= limit) {
+          problems.push(`${modelLabel} takes up to ${limit} reference image(s)${limit < maxImages ? " alongside a video" : ""}.`);
+          continue;
+        }
+        accepted.push({ file, previewUrl: URL.createObjectURL(file), uploading: true, kind: "image" });
+      } else {
+        problems.push(`${file.name} is not an image or video.`);
+      }
+    }
+
+    if (problems.length > 0) setMessage(problems[0]);
+    if (accepted.length === 0) return;
+    setter([...current, ...accepted]);
+    for (const item of accepted) {
+      void uploadReferenceFile(item.previewUrl, item.file, setter);
+    }
+  }
+
+  async function extendVideo(options: { addSeconds: number; position: "start" | "end"; prompt: string }) {
+    const target = extendTarget;
+    if (!target) return;
+    setBusy(true);
+    setMessage(null);
+
+    try {
+      const response = await fetch("/api/extend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ creativeId: target.id, ...options }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as { error?: string };
+      if (!response.ok) {
+        setMessage(payload.error ?? "Could not start the extension");
+        return;
+      }
+      setExtendTarget(null);
+      setMessage(`Extending video by ${options.addSeconds}s with LTX 2.3. The result appears in the gallery when it's ready.`);
+      await refreshData();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Request failed");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -311,6 +450,7 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
     duration?: string;
     quality?: string;
     audio?: string;
+    videoMode?: string;
     references?: UploadPreview[];
     onSuccess?: () => void;
   }) {
@@ -455,6 +595,7 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
       duration: videoDuration,
       quality: videoQuality,
       audio: videoModelSupportsAudioToggle(videoModelId) ? videoAudio : undefined,
+      videoMode: klingVideoModeActive ? videoRefMode : undefined,
       references: videoReferences,
       onSuccess: () => {
         setVideoPrompt("");
@@ -766,6 +907,10 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
 
   const imageModel = imageModelOptions.find((option) => option.id === imageModelId);
   const videoModel = videoModelOptions.find((option) => option.id === videoModelId);
+  // Kling O1 with a reference video can either follow it ("reference") or edit it.
+  const klingVideoModeActive =
+    (videoModelId === "kling-o1" || videoModelId === "kling-o1-pro") &&
+    videoReferences.some((item) => item.kind === "video");
 
   return (
     <div className="min-h-screen bg-[#08080a] text-[#ededef]">
@@ -911,7 +1056,16 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
                       }
                     } else {
                       setVideoModelId(value);
-                      setVideoReferences((current) => current.slice(0, getVideoMaxReferences(value)));
+                      setVideoReferences((current) => {
+                        const rules = getReferenceVideoRules(value);
+                        const videos = current
+                          .filter((item) => item.kind === "video")
+                          .slice(0, rules?.maxVideos ?? 0);
+                        const images = current
+                          .filter((item) => item.kind === "image")
+                          .slice(0, getVideoMaxReferences(value));
+                        return [...images, ...videos];
+                      });
                       const qualityOpts = getVideoQualityOptions(value);
                       if (!qualityOpts.includes(videoQuality)) setVideoQuality(qualityOpts[0]);
                       const durationOpts = getVideoDurationOptions(value);
@@ -953,7 +1107,18 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
                     tab === "image" ? setImageCount(value) : setVideoCount(value)
                   }
                 />
-                {tab === "video" ? (
+                {tab === "video" && klingVideoModeActive ? (
+                  <SelectField
+                    label="Video use"
+                    options={["reference", "edit"]}
+                    value={videoRefMode}
+                    onChange={setVideoRefMode}
+                    renderLabel={(value) =>
+                      value === "edit" ? "Edit this video" : "New shot like it"
+                    }
+                  />
+                ) : null}
+                {tab === "video" && !(klingVideoModeActive && videoRefMode === "edit") ? (
                   <SelectField
                     label="Duration"
                     options={getVideoDurationOptions(videoModelId)}
@@ -990,29 +1155,16 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
               </div>
 
               <UploadField
-                maxFiles={tab === "image" ? 4 : getVideoMaxReferences(videoModelId)}
+                maxFiles={
+                  tab === "image"
+                    ? 4
+                    : getVideoMaxReferences(videoModelId) +
+                      (getReferenceVideoRules(videoModelId)?.maxVideos ?? 0)
+                }
+                acceptVideos={tab === "video" && Boolean(getReferenceVideoRules(videoModelId))}
+                videoHint={tab === "video" ? getReferenceVideoRules(videoModelId)?.hint : undefined}
                 previews={tab === "image" ? imageReferences : videoReferences}
-                onAdd={(files) => {
-                  const oversized = files.filter((f) => f.size > 4 * 1024 * 1024);
-                  if (oversized.length > 0) {
-                    setMessage("Reference image is too large. Please use a file under 4 MB.");
-                    return;
-                  }
-                  const current = tab === "image" ? imageReferences : videoReferences;
-                  const setter = tab === "image" ? setImageReferences : setVideoReferences;
-                  const max = tab === "image" ? 4 : getVideoMaxReferences(videoModelId);
-                  const newItems = files.map((file) => ({
-                    file,
-                    previewUrl: URL.createObjectURL(file),
-                    uploading: true as const,
-                    uploadedUrl: undefined,
-                  }));
-                  const combined = [...current, ...newItems].slice(0, max);
-                  setter(combined);
-                  for (const item of combined.slice(current.length)) {
-                    void uploadReferenceFile(item.previewUrl, item.file, setter);
-                  }
-                }}
+                onAdd={(files) => void addReferenceFiles(files)}
                 onRemove={(index) => {
                   const current = tab === "image" ? imageReferences : videoReferences;
                   const setter = tab === "image" ? setImageReferences : setVideoReferences;
@@ -1603,6 +1755,18 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
                           ))}
                       </>
                     ) : null}
+                    {creative.kind === "video" && creative.status === "completed" ? (
+                      <button
+                        className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.06] bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-[#9898a0] transition hover:border-white/[0.12] hover:text-[#ededef] disabled:cursor-not-allowed disabled:opacity-40"
+                        disabled={busy || Boolean(data.configurationError)}
+                        onClick={() => setExtendTarget(creative)}
+                        title="Add 2-20 seconds at the start or end with LTX 2.3 ($0.10/s)"
+                        type="button"
+                      >
+                        <Clock className="size-3.5" />
+                        Extend
+                      </button>
+                    ) : null}
                     {creative.outputUrl ? (
                       <a
                         // No text size/weight classes: the buttons beside it inherit the page
@@ -1622,6 +1786,16 @@ export function DashboardApp({ initialData }: { initialData: AppData }) {
           </div>
         </section>
       </main>
+      {extendTarget ? (
+        <ExtendDialog
+          busy={busy}
+          defaultPrompt=""
+          durationSeconds={extendTarget.durationSeconds}
+          onCancel={() => setExtendTarget(null)}
+          onConfirm={(options) => void extendVideo(options)}
+          title={`${extendTarget.modelLabel} video`}
+        />
+      ) : null}
       {vmakeDialog ? (
         <VmakeDialog
           key={`${vmakeDialog.target.type}-${vmakeDialog.operation}`}
@@ -1718,6 +1892,8 @@ function TabButton(props: {
 function UploadField(props: {
   previews: UploadPreview[];
   maxFiles: number;
+  acceptVideos?: boolean;
+  videoHint?: string;
   onAdd: (files: File[]) => void;
   onRemove: (index: number) => void;
 }) {
@@ -1745,7 +1921,7 @@ function UploadField(props: {
           <Upload className="size-3.5" />
           Add references
           <input
-            accept="image/*"
+            accept={props.acceptVideos ? "image/*,video/*" : "image/*"}
             className="hidden"
             multiple={props.maxFiles > 1}
             onChange={(event) => props.onAdd(Array.from(event.target.files ?? []))}
@@ -1753,10 +1929,13 @@ function UploadField(props: {
           />
         </label>
         <span className="text-[11px] text-[#3d3d44]">
-          JPG, PNG — optional · paste to add
+          {props.acceptVideos ? "Images or videos" : "JPG, PNG"} — optional · paste to add
           {props.maxFiles > 1 ? ` · max ${props.maxFiles}` : ""}
         </span>
       </div>
+      {props.acceptVideos && props.videoHint ? (
+        <p className="mt-2 text-[11px] text-[#5c5c66]">{props.videoHint}</p>
+      ) : null}
       {props.previews.length > 0 ? (
         <div className="mt-3 grid grid-cols-4 gap-2 sm:grid-cols-5">
           {props.previews.map((preview, index) => (
@@ -1764,11 +1943,25 @@ function UploadField(props: {
               key={preview.previewUrl}
               className="group relative overflow-hidden rounded-md border border-white/[0.06]"
             >
-              <img
-                alt={preview.file.name}
-                className="aspect-square h-full w-full object-cover"
-                src={preview.previewUrl}
-              />
+              {preview.kind === "video" ? (
+                <>
+                  <video
+                    className="aspect-square h-full w-full object-cover"
+                    muted
+                    playsInline
+                    src={preview.previewUrl}
+                  />
+                  <span className="absolute bottom-0.5 left-0.5 rounded bg-black/70 px-1 font-mono text-[9px] text-white">
+                    {preview.durationSeconds ? `${preview.durationSeconds.toFixed(1)}s` : "video"}
+                  </span>
+                </>
+              ) : (
+                <img
+                  alt={preview.file.name}
+                  className="aspect-square h-full w-full object-cover"
+                  src={preview.previewUrl}
+                />
+              )}
               {preview.uploading ? (
                 <div className="absolute inset-0 flex items-center justify-center bg-black/50">
                   <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />

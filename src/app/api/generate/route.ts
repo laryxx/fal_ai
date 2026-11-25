@@ -6,6 +6,7 @@ import {
   convexGetUserById,
 } from "@/lib/convex";
 import { submitFalJob } from "@/lib/fal";
+import { isOwnR2Url } from "@/lib/r2";
 import {
   imageGenerationSchema,
   prepareImageRequest,
@@ -42,6 +43,26 @@ export async function POST(request: Request) {
   const referenceUrls = formData
     .getAll("referenceUrls")
     .filter((v): v is string => typeof v === "string" && v.length > 0);
+  // Reference videos arrive as parallel lists: URL and length in seconds (read in the browser).
+  const referenceVideoUrls = formData
+    .getAll("referenceVideoUrls")
+    .filter((v): v is string => typeof v === "string" && v.length > 0);
+  const referenceVideoSeconds = formData.getAll("referenceVideoSeconds").map((v) => Number(v));
+  const referenceVideos = referenceVideoUrls.map((url, index) => ({
+    url,
+    seconds: referenceVideoSeconds[index],
+  }));
+  if (referenceVideos.some((video) => !Number.isFinite(video.seconds) || video.seconds <= 0)) {
+    return NextResponse.json({ error: "A reference video's length is missing" }, { status: 400 });
+  }
+  if (
+    [...referenceUrls, ...referenceVideoUrls].some(
+      (url) => !isOwnR2Url(url, `references/${user._id}/`),
+    )
+  ) {
+    return NextResponse.json({ error: "A reference file was not found" }, { status: 400 });
+  }
+  const videoMode = asString(formData.get("videoMode")) === "edit" ? "edit" : "reference";
 
   const parsed =
     kind === "video"
@@ -74,7 +95,8 @@ export async function POST(request: Request) {
   if (
     parsed.data.kind === "video" &&
     videoModelRequiresReference(parsed.data.modelId) &&
-    referenceUrls.length === 0
+    referenceUrls.length === 0 &&
+    referenceVideos.length === 0
   ) {
     return NextResponse.json(
       { error: `${getModelLabel(parsed.data.modelId)} needs at least one reference image` },
@@ -100,6 +122,8 @@ export async function POST(request: Request) {
               duration: parsed.data.duration,
               audio: parsed.data.audio === "on",
               referenceUrls,
+              referenceVideos,
+              videoMode,
             })
           : prepareImageRequest({
               modelId: parsed.data.modelId,
@@ -123,7 +147,10 @@ export async function POST(request: Request) {
         position: index + 1,
         referenceAssetIds,
         durationSeconds:
-          parsed.data.kind === "video" ? parsed.data.duration : undefined,
+          parsed.data.kind === "video"
+            ? ("outputDurationSeconds" in requestSpec ? requestSpec.outputDurationSeconds : undefined) ??
+              parsed.data.duration
+            : undefined,
         resolution: requestSpec.resolution,
         falRequestId,
         estimatedCostUsdCents: requestSpec.estimatedCostUsdCents,

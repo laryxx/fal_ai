@@ -152,6 +152,9 @@ export async function convexGetCreativeForEnhancement(
   status: string;
   provider: string;
   durationSeconds: number | null;
+  outputUrl: string | null;
+  prompt: string;
+  aspectRatio: string;
   width: number | null;
   height: number | null;
 } | null> {

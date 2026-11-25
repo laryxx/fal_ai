@@ -254,6 +254,79 @@ export function videoModelRequiresReference(modelId: string) {
   return modelId === "kling-o1" || modelId === "kling-o1-pro";
 }
 
+export type ReferenceVideoRules = {
+  maxVideos: number;
+  minSecondsEach?: number;
+  maxSecondsEach?: number;
+  minTotalSeconds?: number;
+  maxTotalSeconds?: number;
+  maxBytesEach?: number;
+  maxTotalBytes?: number;
+  minShortSide?: number;
+  maxImagesWithVideo: number;
+  hint: string;
+};
+
+/** Which video models accept reference videos, and fal's limits for them (null = images only). */
+export function getReferenceVideoRules(modelId: string): ReferenceVideoRules | null {
+  if (modelId === "seedance-2") {
+    return {
+      maxVideos: 3,
+      minTotalSeconds: 2,
+      maxTotalSeconds: 15,
+      maxTotalBytes: 50 * 1024 * 1024,
+      maxImagesWithVideo: 9,
+      hint: "Videos: up to 3, 2-15 s in total, under 50 MB. Mention them as @Video1, @Video2.",
+    };
+  }
+  if (modelId === "kling-o1" || modelId === "kling-o1-pro") {
+    return {
+      maxVideos: 1,
+      minSecondsEach: 3,
+      maxSecondsEach: 10,
+      maxBytesEach: 200 * 1024 * 1024,
+      minShortSide: 720,
+      maxImagesWithVideo: 4,
+      hint: "Video: 1, 3-10 s, MP4/MOV, at least 720p. Mention it as @Video1.",
+    };
+  }
+  return null;
+}
+
+export type ReferenceVideo = { url: string; seconds: number };
+export type VideoReferenceMode = "reference" | "edit";
+
+/** LTX 2.3 "extend video": adds 2-20 s at the start or end of an existing clip ($0.10 per generated second). */
+export const extendSecondsOptions = [2, 3, 5, 8, 10, 15, 20] as const;
+
+export function prepareExtendRequest(args: {
+  videoUrl: string;
+  prompt?: string;
+  addSeconds: number;
+  position: "start" | "end";
+}) {
+  if (!(extendSecondsOptions as readonly number[]).includes(args.addSeconds)) {
+    throw new Error("Extend supports 2, 3, 5, 8, 10, 15 or 20 seconds");
+  }
+  const input: Record<string, unknown> = {
+    video_url: args.videoUrl,
+    duration: args.addSeconds,
+    mode: args.position,
+  };
+  if (args.prompt?.trim()) input.prompt = args.prompt.trim();
+
+  return {
+    endpointId: "fal-ai/ltx-2.3/extend-video",
+    modelLabel: "LTX 2.3 Extend",
+    modelFamily: "ltx-2.3-extend",
+    estimatedCostUsdCents: args.addSeconds * 10,
+    billingUnit: "second",
+    billableUnits: args.addSeconds,
+    resolution: `+${args.addSeconds}s at ${args.position}`,
+    input,
+  };
+}
+
 export function getModelLabel(modelId: string) {
   return (
     [...imageModelOptions, ...videoModelOptions].find((option) => option.id === modelId)?.label ??
@@ -463,9 +536,126 @@ export function prepareVideoRequest(args: {
   duration: number;
   audio?: boolean;
   referenceUrls: string[];
+  referenceVideos?: ReferenceVideo[];
+  videoMode?: VideoReferenceMode;
 }) {
   const hasReferences = args.referenceUrls.length > 0;
   const primaryReference = args.referenceUrls[0];
+  const referenceVideos = args.referenceVideos ?? [];
+
+  if (referenceVideos.length > 0) {
+    const rules = getReferenceVideoRules(args.modelId);
+    if (!rules) {
+      throw new Error(`${getModelLabel(args.modelId)} doesn't accept reference videos`);
+    }
+    if (referenceVideos.length > rules.maxVideos) {
+      throw new Error(`${getModelLabel(args.modelId)} accepts up to ${rules.maxVideos} reference video(s)`);
+    }
+    if (args.referenceUrls.length > rules.maxImagesWithVideo) {
+      throw new Error(
+        `${getModelLabel(args.modelId)} accepts up to ${rules.maxImagesWithVideo} images alongside a video`,
+      );
+    }
+    const inputSeconds = referenceVideos.reduce((sum, v) => sum + v.seconds, 0);
+    if (rules.minTotalSeconds && inputSeconds < rules.minTotalSeconds) {
+      throw new Error(`Reference videos must be at least ${rules.minTotalSeconds}s in total`);
+    }
+    if (rules.maxTotalSeconds && inputSeconds > rules.maxTotalSeconds + 0.5) {
+      throw new Error(`Reference videos can be at most ${rules.maxTotalSeconds}s in total`);
+    }
+    for (const video of referenceVideos) {
+      if (rules.minSecondsEach && video.seconds < rules.minSecondsEach - 0.1) {
+        throw new Error(`The reference video must be at least ${rules.minSecondsEach}s long`);
+      }
+      if (rules.maxSecondsEach && video.seconds > rules.maxSecondsEach + 0.5) {
+        throw new Error(`The reference video can be at most ${rules.maxSecondsEach}s long`);
+      }
+    }
+
+    if (args.modelId === "seedance-2") {
+      if (![5, 10, 15].includes(args.duration)) {
+        throw new Error("Seedance 2.0 is configured for 5s, 10s, or 15s clips here");
+      }
+      // With video input fal bills 0.6x per token, but the input video's seconds
+      // count too: tokens scale with (input + output) duration.
+      const centsPerSecond = args.quality === "1080p" ? 68.2 * 0.6 : 30.24 * 0.6;
+      const input: Record<string, unknown> = {
+        prompt: args.prompt,
+        video_urls: referenceVideos.map((v) => v.url),
+        duration: args.duration,
+        resolution: args.quality,
+        aspect_ratio: args.aspectRatio,
+      };
+      if (hasReferences) input.image_urls = args.referenceUrls;
+
+      return {
+        endpointId: "bytedance/seedance-2.0/reference-to-video",
+        modelLabel: "Seedance 2.0",
+        modelFamily: args.modelId,
+        estimatedCostUsdCents:
+          Math.round((args.duration + inputSeconds) * centsPerSecond * 100) / 100,
+        billingUnit: "second",
+        billableUnits: args.duration,
+        resolution: `${args.quality} + video ref`,
+        input,
+      };
+    }
+
+    // Kling O1 / O1 Pro with a video: "reference" makes a new shot with the
+    // video's motion and camera style; "edit" changes the video itself.
+    const pro = args.modelId === "kling-o1-pro";
+    const label = pro ? "Kling O1 Pro" : "Kling O1";
+    const tier = pro ? "" : "standard/";
+    const centsPerSecond = pro ? 16.8 : 12.6;
+    const mode: VideoReferenceMode = args.videoMode === "edit" ? "edit" : "reference";
+    const video = referenceVideos[0];
+
+    if (mode === "edit") {
+      // Output has the same length as the input video, and is billed on it.
+      const seconds = Math.max(3, Math.min(10, Math.ceil(video.seconds)));
+      const input: Record<string, unknown> = {
+        prompt: args.prompt,
+        video_url: video.url,
+        keep_audio: true,
+      };
+      if (hasReferences) input.image_urls = args.referenceUrls;
+
+      return {
+        endpointId: `fal-ai/kling-video/o1/${tier}video-to-video/edit`,
+        modelLabel: `${label} Edit`,
+        modelFamily: args.modelId,
+        estimatedCostUsdCents: Math.round(seconds * centsPerSecond * 100) / 100,
+        billingUnit: "second",
+        billableUnits: seconds,
+        outputDurationSeconds: seconds,
+        resolution: "video edit",
+        input,
+      };
+    }
+
+    if (![3, 5, 8, 10].includes(args.duration)) {
+      throw new Error(`${label} is configured for 3s, 5s, 8s, or 10s clips here`);
+    }
+    const input: Record<string, unknown> = {
+      prompt: args.prompt,
+      video_url: video.url,
+      duration: String(args.duration),
+      aspect_ratio: args.aspectRatio,
+      keep_audio: false,
+    };
+    if (hasReferences) input.image_urls = args.referenceUrls;
+
+    return {
+      endpointId: `fal-ai/kling-video/o1/${tier}video-to-video/reference`,
+      modelLabel: label,
+      modelFamily: args.modelId,
+      estimatedCostUsdCents: Math.round(args.duration * centsPerSecond * 100) / 100,
+      billingUnit: "second",
+      billableUnits: args.duration,
+      resolution: "video ref",
+      input,
+    };
+  }
 
   if (args.modelId === "wan-2.2") {
     if (![5, 10].includes(args.duration)) {
@@ -501,7 +691,7 @@ export function prepareVideoRequest(args: {
     const pro = args.modelId === "kling-o1-pro";
     const label = pro ? "Kling O1 Pro" : "Kling O1";
     if (!hasReferences) {
-      throw new Error(`${label} needs at least one reference image`);
+      throw new Error(`${label} needs at least one reference image or video`);
     }
     if (![3, 5, 8, 10].includes(args.duration)) {
       throw new Error(`${label} is configured for 3s, 5s, 8s, or 10s clips here`);

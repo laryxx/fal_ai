@@ -252,6 +252,9 @@ export const getCreativeForEnhancement = query({
       status: creative.status,
       provider: creative.provider ?? "fal",
       durationSeconds: creative.durationSeconds ?? null,
+      outputUrl: creative.outputUrl ?? null,
+      prompt: creative.prompt,
+      aspectRatio: creative.aspectRatio,
       // Only known for files whose size we recorded (Vmake results, uploads).
       width: asset?.width ?? null,
       height: asset?.height ?? null,
