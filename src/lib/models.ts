@@ -6,6 +6,7 @@ export type ImageModelId =
   | "nano-banana-pro"
   | "seedream-v4"
   | "nano-banana-2.1"
+  | "nano-banana-3"
   | "wan-2.7"
   | "wan-2.7-pro"
   | "gpt-image-2.5-sunburst"
@@ -16,6 +17,7 @@ const imageModelIds = [
   "nano-banana-pro",
   "seedream-v4",
   "nano-banana-2.1",
+  "nano-banana-3",
   "wan-2.7",
   "wan-2.7-pro",
   "gpt-image-2.5-sunburst",
@@ -69,6 +71,12 @@ export const imageModelOptions = [
     label: "Nano Banana 2.1",
     description: "Google's next-gen flagship image model (1K).",
     priceLabel: "$0.04 / image",
+  },
+  {
+    id: "nano-banana-3",
+    label: "Nano Banana 3",
+    description: "Google's newest image model (1K); up to 4 references here.",
+    priceLabel: "~$0.04 / image",
   },
   {
     id: "wan-2.7",
@@ -416,8 +424,11 @@ export function prepareImageRequest(args: {
     };
   }
 
-  if (args.modelId === "nano-banana-2.1") {
-    // Token-billed; fal quotes about $0.040 per 1K image, plus ~$0.002 per input image.
+  if (args.modelId === "nano-banana-2.1" || args.modelId === "nano-banana-3") {
+    // Token-billed; about $0.040-0.041 per 1K image, plus ~$0.002 per input image.
+    // fal returns the real charge (usage.cost) with the result; the sync route records that.
+    const v3 = args.modelId === "nano-banana-3";
+    const base = v3 ? "google/nano-banana-3" : "google/nano-banana-2.1";
     const input: Record<string, unknown> = {
       prompt: args.prompt,
       aspect_ratio: args.aspectRatio,
@@ -428,10 +439,10 @@ export function prepareImageRequest(args: {
     if (hasReferences) input.image_urls = args.referenceUrls;
 
     return {
-      endpointId: hasReferences ? "google/nano-banana-2.1/edit" : "google/nano-banana-2.1",
-      modelLabel: "Nano Banana 2.1",
+      endpointId: hasReferences ? `${base}/edit` : base,
+      modelLabel: v3 ? "Nano Banana 3" : "Nano Banana 2.1",
       modelFamily: args.modelId,
-      estimatedCostUsdCents: toCents(0.04 + args.referenceUrls.length * 0.002),
+      estimatedCostUsdCents: toCents((v3 ? 0.0413 : 0.04) + args.referenceUrls.length * 0.002),
       billingUnit: "image",
       billableUnits: 1,
       resolution: "1K",

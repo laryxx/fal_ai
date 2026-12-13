@@ -28,8 +28,18 @@ type FalResultShape = {
   data?: {
     images?: FalMediaFile[];
     video?: FalMediaFile;
+    // Token-billed models (e.g. Nano Banana 3) report what fal actually charged.
+    usage?: { cost?: number };
   };
 };
+
+/** fal's real charge in US cents when the result reports it, otherwise null. */
+function getReportedCostCents(result: FalResultShape) {
+  const cost = result.data?.usage?.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0
+    ? Math.round(cost * 100 * 1000) / 1000
+    : null;
+}
 
 function getFileNameFromUrl(url: string, fallback: string) {
   const pathname = new URL(url).pathname;
@@ -185,7 +195,7 @@ export async function POST(request: Request) {
           sizeBytes: buffer.byteLength,
           durationSeconds: creative.durationSeconds ?? undefined,
         },
-        actualCostUsdCents: creative.estimatedCostUsdCents,
+        actualCostUsdCents: getReportedCostCents(result) ?? creative.estimatedCostUsdCents,
         outputUrl: uploaded.publicUrl,
         outputMimeType: contentType,
       });
